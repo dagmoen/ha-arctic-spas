@@ -1,15 +1,32 @@
-"""WebSocket connection to the spa's local Customer Portal server (port 8765).
+"""Local connection to the spa's Customer Portal server.
 
-The spa does not broadcast on a timer: send {"query": 0} to get a snapshot. The
-coordinator keeps a persistent WebSocket open (auto-reconnecting) and re-queries
-on an interval; a background reader merges the pushed envelopes into the state.
-Commands are sent as plain JSON on the same socket.
+Two transports carry the same native JSON envelopes
+(``{"action": "publish", "topic": "live"|"sett"|..., "data": {...}}``):
+
+* **WebSocket** on port 8765 (YOC 3.x up to 3.2.13).
+* **MQTT** on port 1883 (YOC 3.2.14+). That firmware restricts the WebSocket to
+  the spa's own touchscreen: it accepts the upgrade, then closes with code 1008
+  "local screen only". The spa instead runs an anonymous plaintext MQTT broker;
+  it publishes envelopes on ``/local/lpc`` and takes queries and commands on
+  ``/local/websocket``.
+
+The client starts on the WebSocket and switches to MQTT for good once the spa
+answers "local screen only" (or the WebSocket gives nothing while 1883 is
+open). The spa does not broadcast on a timer: send {"query": 0} to get a
+snapshot. The coordinator keeps the connection open (auto-reconnecting) and
+re-queries on an interval; a background reader merges the pushed envelopes
+into the state. Commands are sent as plain JSON on the same connection.
+
+The MQTT side is a tiny MQTT 3.1.1 client (QoS 0 only) on asyncio streams, so
+the integration keeps having no external requirements.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
+import os
+import struct
 from datetime import timedelta
 from typing import Any
 
@@ -34,17 +51,67 @@ _WS_HEARTBEAT = 25.0       # aiohttp ping to detect a dead TCP link
 _QUERY_REPLY_TIMEOUT = 5.0  # how long to wait for a `live` after a query
 _SETT_REPLY_TIMEOUT = 3.0   # extra wait for `sett` (config/capability flags)
 
+TRANSPORT_WS = "websocket"
+TRANSPORT_MQTT = "mqtt"
+
+_WS_CLOSE_SCREEN_ONLY = 1008  # YOC 3.2.14+: "local screen only"
+_MQTT_PORT = 1883
+_MQTT_SUB_TOPIC = "/local/lpc"         # spa -> us
+_MQTT_PUB_TOPIC = "/local/websocket"   # us -> spa (queries and commands)
+_MQTT_KEEPALIVE = 30
+_MQTT_CONNECT_TIMEOUT = 10.0
+
+
+def _mqtt_str(value: str) -> bytes:
+    raw = value.encode()
+    return struct.pack("!H", len(raw)) + raw
+
+
+def _mqtt_packet(first_byte: int, body: bytes) -> bytes:
+    """Frame an MQTT control packet (fixed header + remaining length)."""
+    length = len(body)
+    out = bytearray([first_byte])
+    while True:
+        byte, length = length % 128, length // 128
+        out.append(byte | (0x80 if length else 0))
+        if not length:
+            return bytes(out) + body
+
+
+async def _mqtt_read_packet(reader: asyncio.StreamReader) -> tuple[int, bytes]:
+    """Read one MQTT packet; return (packet type, body)."""
+    first = (await reader.readexactly(1))[0]
+    length, mult = 0, 1
+    for _ in range(4):
+        byte = (await reader.readexactly(1))[0]
+        length += (byte & 0x7F) * mult
+        if not byte & 0x80:
+            break
+        mult *= 128
+    body = await reader.readexactly(length) if length else b""
+    return first >> 4, body
+
+
+class _ScreenOnly(Exception):
+    """The WebSocket is locked to the spa's touchscreen (YOC 3.2.14+)."""
+
 
 class SpaWebSocketClient:
-    """Persistent auto-reconnecting WebSocket to ws://<host>:<port>."""
+    """Persistent auto-reconnecting connection to the spa (WebSocket or MQTT).
+
+    The name is kept for compatibility; the transport is picked at runtime.
+    """
 
     def __init__(self, hass: HomeAssistant, host: str, port: int) -> None:
         self._hass = hass
         self._host = host
         self._port = port
         self._url = f"ws://{host}:{port}"
+        self.transport = TRANSPORT_WS
         self.sections: dict[str, dict[str, Any]] = {}
         self._ws: aiohttp.ClientWebSocketResponse | None = None
+        self._mqtt_writer: asyncio.StreamWriter | None = None
+        self._mqtt_lock = asyncio.Lock()
         self._supervisor: asyncio.Task | None = None
         self._running = False
         self._connected = asyncio.Event()
@@ -54,7 +121,7 @@ class SpaWebSocketClient:
     async def async_start(self) -> None:
         self._running = True
         self._supervisor = self._hass.async_create_background_task(
-            self._run(), name=f"{DOMAIN}_ws_{self._host}"
+            self._run(), name=f"{DOMAIN}_conn_{self._host}"
         )
 
     async def async_stop(self) -> None:
@@ -63,41 +130,149 @@ class SpaWebSocketClient:
             self._supervisor.cancel()
         if self._ws is not None and not self._ws.closed:
             await self._ws.close()
+        if self._mqtt_writer is not None:
+            self._mqtt_writer.close()
 
     @property
     def connected(self) -> bool:
+        if self.transport == TRANSPORT_MQTT:
+            return self._mqtt_writer is not None and not self._mqtt_writer.is_closing()
         return self._ws is not None and not self._ws.closed
+
+    # ── supervisor ───────────────────────────────────────────────────────────
 
     async def _run(self) -> None:
         attempt = 0
-        session = async_get_clientsession(self._hass)
         while self._running:
+            got_data = False
             try:
-                async with session.ws_connect(
-                    self._url, heartbeat=_WS_HEARTBEAT
-                ) as ws:
-                    self._ws = ws
-                    self._connected.set()
-                    attempt = 0
-                    _LOGGER.debug("Connected to spa %s", self._url)
-                    await ws.send_str(json.dumps(QUERY))
-                    async for msg in ws:
-                        if msg.type == aiohttp.WSMsgType.TEXT:
-                            self._handle(msg.data)
-                        elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
-                            break
+                if self.transport == TRANSPORT_MQTT:
+                    got_data = await self._run_mqtt()
+                else:
+                    got_data = await self._run_ws()
             except asyncio.CancelledError:
                 raise
+            except _ScreenOnly:
+                _LOGGER.info(
+                    "Spa %s WebSocket is screen-only (YOC 3.2.14+); using MQTT on port %d",
+                    self._host, _MQTT_PORT,
+                )
+                self.transport = TRANSPORT_MQTT
+                continue
             except Exception as err:  # noqa: BLE001 - keep the supervisor alive
-                _LOGGER.debug("Spa WebSocket error: %s", err)
+                _LOGGER.debug("Spa %s connection error: %s", self.transport, err)
             finally:
                 self._ws = None
+                self._mqtt_writer = None
                 self._connected.clear()
             if not self._running:
                 break
+            if got_data:
+                attempt = 0
             delay = _RECONNECT_BACKOFF[min(attempt, len(_RECONNECT_BACKOFF) - 1)]
             attempt += 1
             await asyncio.sleep(delay)
+
+    # ── WebSocket transport ──────────────────────────────────────────────────
+
+    async def _run_ws(self) -> bool:
+        session = async_get_clientsession(self._hass)
+        got_data = False
+        async with session.ws_connect(self._url, heartbeat=_WS_HEARTBEAT) as ws:
+            self._ws = ws
+            self._connected.set()
+            _LOGGER.debug("Connected to spa %s", self._url)
+            await ws.send_str(json.dumps(QUERY))
+            async for msg in ws:
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    got_data = True
+                    self._handle(msg.data)
+                elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                    break
+            if ws.close_code == _WS_CLOSE_SCREEN_ONLY:
+                raise _ScreenOnly
+            if not got_data and await self._mqtt_port_open():
+                # Upgraded but silent, and a broker answers: treat as 3.2.14+.
+                raise _ScreenOnly
+        return got_data
+
+    async def _mqtt_port_open(self) -> bool:
+        try:
+            _r, w = await asyncio.wait_for(
+                asyncio.open_connection(self._host, _MQTT_PORT), timeout=3
+            )
+        except (OSError, asyncio.TimeoutError):
+            return False
+        w.close()
+        return True
+
+    # ── MQTT transport (YOC 3.2.14+) ─────────────────────────────────────────
+
+    async def _run_mqtt(self) -> bool:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(self._host, _MQTT_PORT),
+            timeout=_MQTT_CONNECT_TIMEOUT,
+        )
+        got_data = False
+        pinger: asyncio.Task | None = None
+        try:
+            client_id = f"ha-arctic-spas-{os.urandom(4).hex()}"
+            connect = (
+                _mqtt_str("MQTT") + bytes([4, 0x02])  # 3.1.1, clean session
+                + struct.pack("!H", _MQTT_KEEPALIVE) + _mqtt_str(client_id)
+            )
+            writer.write(_mqtt_packet(0x10, connect))
+            await writer.drain()
+            ptype, body = await asyncio.wait_for(
+                _mqtt_read_packet(reader), timeout=_MQTT_CONNECT_TIMEOUT
+            )
+            if ptype != 2 or len(body) < 2 or body[1] != 0:
+                raise ConnectionError(f"MQTT connect refused: {body!r}")
+            writer.write(
+                _mqtt_packet(0x82, struct.pack("!H", 1) + _mqtt_str(_MQTT_SUB_TOPIC) + b"\x00")
+            )
+            await writer.drain()
+
+            self._mqtt_writer = writer
+            self._connected.set()
+            _LOGGER.debug("Connected to spa MQTT %s:%d", self._host, _MQTT_PORT)
+            await self._mqtt_publish(QUERY)
+            pinger = self._hass.async_create_background_task(
+                self._mqtt_pinger(writer), name=f"{DOMAIN}_mqtt_ping_{self._host}"
+            )
+
+            while True:
+                # Pings get a PINGRESP, so silence for 2x keepalive = dead link.
+                ptype, body = await asyncio.wait_for(
+                    _mqtt_read_packet(reader), timeout=_MQTT_KEEPALIVE * 2
+                )
+                if ptype == 3:  # PUBLISH (we only subscribe at QoS 0)
+                    topic_len = struct.unpack("!H", body[:2])[0]
+                    got_data = True
+                    self._handle(body[2 + topic_len:].decode(errors="replace"))
+        finally:
+            if pinger:
+                pinger.cancel()
+            writer.close()
+        return got_data
+
+    async def _mqtt_pinger(self, writer: asyncio.StreamWriter) -> None:
+        while not writer.is_closing():
+            await asyncio.sleep(_MQTT_KEEPALIVE / 2)
+            async with self._mqtt_lock:
+                writer.write(b"\xc0\x00")  # PINGREQ
+                await writer.drain()
+
+    async def _mqtt_publish(self, payload: dict[str, Any]) -> None:
+        writer = self._mqtt_writer
+        if writer is None or writer.is_closing():
+            raise ConnectionError("spa MQTT not connected")
+        packet = _mqtt_packet(0x30, _mqtt_str(_MQTT_PUB_TOPIC) + json.dumps(payload).encode())
+        async with self._mqtt_lock:
+            writer.write(packet)
+            await writer.drain()
+
+    # ── shared ───────────────────────────────────────────────────────────────
 
     def _handle(self, raw: str) -> None:
         try:
@@ -115,6 +290,16 @@ class SpaWebSocketClient:
             elif section == "sett":
                 self._sett_event.set()
 
+    async def _send(self, payload: dict[str, Any]) -> None:
+        """Send JSON on whichever transport is up; raise if none is."""
+        if self.transport == TRANSPORT_MQTT:
+            await self._mqtt_publish(payload)
+            return
+        ws = self._ws
+        if ws is None or ws.closed:
+            raise ConnectionError("spa WebSocket not connected")
+        await ws.send_str(json.dumps(payload))
+
     async def async_query(self) -> dict[str, dict[str, Any]]:
         """Request a fresh snapshot and return the merged state."""
         try:
@@ -123,8 +308,11 @@ class SpaWebSocketClient:
             raise UpdateFailed("spa not reachable") from err
         self._live_event.clear()
         self._sett_event.clear()
-        assert self._ws is not None
-        await self._ws.send_str(json.dumps(QUERY))
+        try:
+            await self._send(QUERY)
+        except (ConnectionError, OSError, aiohttp.ClientError) as err:
+            # Connection dropped between the wait and the send.
+            raise UpdateFailed(f"spa connection lost: {err}") from err
         try:
             await asyncio.wait_for(self._live_event.wait(), timeout=_QUERY_REPLY_TIMEOUT)
         except asyncio.TimeoutError:
@@ -145,10 +333,11 @@ class SpaWebSocketClient:
         except asyncio.TimeoutError:
             _LOGGER.warning("Cannot send command, spa not connected")
             return
-        assert self._ws is not None
-        body = json.dumps(payload)
-        _LOGGER.debug("Sending command: %s", body)
-        await self._ws.send_str(body)
+        _LOGGER.debug("Sending command via %s: %s", self.transport, payload)
+        try:
+            await self._send(payload)
+        except (ConnectionError, OSError, aiohttp.ClientError) as err:
+            _LOGGER.warning("Cannot send command, spa connection lost: %s", err)
 
 
 class SpaCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):

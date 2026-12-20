@@ -2,13 +2,17 @@
 
 Control an Arctic Spas hot tub **locally** from Home Assistant — no cloud
 account, no internet dependency. It talks to the spa's on-board "Customer
-Portal" WebSocket server on your LAN. Unofficial; not affiliated with Arctic Spas.
+Portal" server on your LAN (WebSocket, or the local MQTT broker on YOC 3.2.14+).
+Unofficial; not affiliated with Arctic Spas.
 
 ## Requirements
 
-- Spa with **YOC 3.x firmware** (the generation that runs the local WebSocket
-  server on **port 8765**). Verified against YOC 3.1.66 / LPC 1.2.66 /
-  SpaBoy 1.0.35.
+- Spa with **YOC 3.x firmware**. Up to 3.2.13 the spa serves a local WebSocket
+  on **port 8765**; from **3.2.14** that WebSocket only serves the spa's own
+  touchscreen ("local screen only") and the integration uses the spa's local
+  MQTT broker on **port 1883** instead. The transport is picked automatically.
+  Verified against YOC 3.1.66 (WebSocket) and YOC 3.2.14 (MQTT), LPC 1.2.66,
+  SpaBoy 1.0.35/1.0.36.
 - Home Assistant 2024.1+.
 - Spa reachable from Home Assistant on the network (same subnet, or routed).
 
@@ -47,7 +51,15 @@ Reverse-engineered from the official app `com.crazedcoders.globalspa` and
 verified live; cross-checked against the community project
 [jkol/ha-arctic-spas](https://github.com/jkol/ha-arctic-spas).
 
-- **Transport:** `ws://<spa-ip>:8765` (the spa's Customer Portal server).
+- **Transport:** `ws://<spa-ip>:8765` (the spa's Customer Portal server) on
+  YOC ≤ 3.2.13. On YOC 3.2.14+ the WebSocket accepts the upgrade and then closes
+  with code 1008 "local screen only"; the integration then switches to the
+  spa's anonymous MQTT broker on port 1883: it subscribes to `/local/lpc` (same
+  envelopes as below) and publishes queries and commands to `/local/websocket`.
+  The local MQTT path was found by
+  [andredigenova](https://github.com/andredigenova/ha-arctic-spas) (see
+  [jkol/ha-arctic-spas#7](https://github.com/jkol/ha-arctic-spas/issues/7)).
+  An existing entry recovers by itself after the firmware update; no re-add.
 - **Read:** on connect the integration sends `{"query": 0}`; the spa replies
   with a full snapshot as envelopes
   `{"action":"publish","topic":"live"|"sett"|"const"|"error"|"status","data":{…}}`.
@@ -85,5 +97,5 @@ and [pashdown/arctic_spa](https://github.com/pashdown/arctic_spa).
 
 ## Status
 
-v0.2 — local WebSocket transport. Read + control verified end-to-end against a
-real spa.
+v0.6 — WebSocket (YOC ≤ 3.2.13) and local MQTT (YOC 3.2.14+) transports, picked
+automatically. Read + control verified end-to-end against a real spa.

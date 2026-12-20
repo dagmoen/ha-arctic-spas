@@ -28,6 +28,7 @@ async def async_get_config_entry_diagnostics(
             "port": entry.data.get("port"),
         },
         "connected": coordinator.client.connected,
+        "transport": coordinator.client.transport,
         "last_update_success": coordinator.last_update_success,
         "active_errors": decode_errors(data.get("error")),
         "sections": {name: _scrub(section) for name, section in data.items()},
