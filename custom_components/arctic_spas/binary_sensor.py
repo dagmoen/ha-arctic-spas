@@ -10,7 +10,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import BINARY_SENSORS, DOMAIN, decode_errors, equipment_installed
+from .const import BINARY_SENSORS, decode_errors, equipment_installed
 from .coordinator import SpaCoordinator
 from .entity import SpaEntity
 
@@ -33,13 +33,15 @@ def _present(coordinator: SpaCoordinator, spec: dict) -> bool:
         return coordinator.get("live", "Filter") is not None
     if field == "__error__":
         return "error" in (coordinator.data or {})
+    if field == "__cloud__":
+        return coordinator.client.transport == "mqtt"
     return equipment_installed(coordinator.get, spec.get("cfg"), spec["section"], field)
 
 
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
-    coordinator: SpaCoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator: SpaCoordinator = entry.runtime_data
     async_add_entities(
         SpaBinarySensor(coordinator, spec)
         for spec in BINARY_SENSORS
@@ -73,6 +75,9 @@ class SpaBinarySensor(SpaEntity, BinarySensorEntity):
             return None if v is None else int(v) in _FILTERING
         if field == "__error__":
             return bool(decode_errors((self.coordinator.data or {}).get("error")))
+        if field == "__cloud__":
+            cloud = ((self.coordinator.data or {}).get("network") or {}).get("cloud")
+            return None if not cloud else cloud.get("state") == "connected"
         value = self._get(self._spec["section"], field)
         if value is None:
             return None

@@ -6,21 +6,24 @@ from typing import Any
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
-from .const import DOMAIN, decode_errors
+from .const import decode_errors
 from .coordinator import SpaCoordinator
 
 # Fields to redact from the dump.
-_REDACT = {"spa_guid", "SPASN", "TAG1", "TAG2"}
+_REDACT = {"spa_guid", "SPASN", "TAG1", "TAG2", "ip", "endpoint"}
 
 
 def _scrub(section: dict[str, Any]) -> dict[str, Any]:
-    return {k: ("**REDACTED**" if k in _REDACT else v) for k, v in section.items()}
+    return {
+        k: "**REDACTED**" if k in _REDACT else _scrub(v) if isinstance(v, dict) else v
+        for k, v in section.items()
+    }
 
 
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: ConfigEntry
 ) -> dict[str, Any]:
-    coordinator: SpaCoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator: SpaCoordinator = entry.runtime_data
     data = coordinator.data or {}
     return {
         "entry": {

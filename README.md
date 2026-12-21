@@ -13,7 +13,7 @@ Unofficial; not affiliated with Arctic Spas.
   MQTT broker on **port 1883** instead. The transport is picked automatically.
   Verified against YOC 3.1.66 (WebSocket) and YOC 3.2.14 (MQTT), LPC 1.2.66,
   SpaBoy 1.0.35/1.0.36.
-- Home Assistant 2024.1+.
+- Home Assistant 2024.8+.
 - Spa reachable from Home Assistant on the network (same subnet, or routed).
 
 Not sure if your spa qualifies? Run `tools/spa_probe.py <spa-ip>` — if it prints
@@ -35,15 +35,22 @@ a `live` section, you're good.
   (`P1next` just advances off→low→high→off), so the select presses the cycle the
   right number of times to reach your choice, and always shows the **active
   speed** — including when the spa drops to low on its own for circulation.
+- **Chlorine Range (select)** — SpaBoy chlorine (ORP) target: low / mid / high,
+  the presets of the app's CL Range screen (545–555, 645–655, 745–755 mV).
 - **Switches** — pumps 2–5, blowers, lights, fogger, SDS, YESS, Onzen, ozone,
   SpaBoy boost, All On. Only installed equipment is created (from `cfg*` flags).
+  The spa's commands toggle, so turning on something that is already on (or
+  off something already off) sends nothing. **Filter Suspension** (config)
+  sets the spa's `FS` setting.
+- **Numbers** (config) — Filtration Frequency (cycles/day) and Filtration
+  Duration (hours), with the limits the spa reports.
 - **Button** — Filter Boost (one-shot timed cycle).
-- **Sensors** — water temp, **power (W)**, SpaBoy pH & chlorine (ORP), filter status,
-  heater status, filtration schedule, an **error** summary (decoded fault
-  names), plus diagnostics (electrode wear, cell temp, input voltage,
-  heater-outlet temp).
+- **Sensors** — water temp, **power (W)**, **energy (kWh**, for the Energy
+  dashboard), SpaBoy pH & chlorine (ORP), filter status, heater status, an
+  **error** summary (decoded fault names), plus diagnostics (electrode wear,
+  cell temp, input voltage, heater-outlet temp, Wi-Fi status).
 - **Binary sensors** — heating, filtering, error (with `active_errors` list),
-  SpaBoy producing/connected, economy.
+  SpaBoy producing/connected, economy, cloud connected (MQTT firmware only).
 
 ## How it works
 
@@ -60,17 +67,23 @@ verified live; cross-checked against the community project
   [andredigenova](https://github.com/andredigenova/ha-arctic-spas) (see
   [jkol/ha-arctic-spas#7](https://github.com/jkol/ha-arctic-spas/issues/7)).
   An existing entry recovers by itself after the firmware update; no re-add.
+  The transport that worked is remembered, so restarts go straight to it.
 - **Read:** on connect the integration sends `{"query": 0}`; the spa replies
   with a full snapshot as envelopes
   `{"action":"publish","topic":"live"|"sett"|"const"|"error"|"status","data":{…}}`.
-  It re-queries every 15 s to keep state fresh (request/response — the spa does
-  **not** stream on a timer).
+  It re-queries every 15 s for `sett`/`status`/`error`, which only come as
+  query replies. `live` changes (a button pressed in the app or on the spa) are
+  pushed by the spa within a second and shown in Home Assistant right away.
+  On MQTT the integration also reads the spa's retained
+  `/local/network/<if>/status` messages for the Wi-Fi and cloud sensors.
 - **Control:** commands are plain JSON on the same socket, e.g. `{"setTSP":100}`,
   `{"P1next":1}`, `{"Linext":0}`. Only known fields are accepted. After a command
   the integration re-queries immediately so HA reflects the change within ~0.5 s.
 - **Scaling (verified):** temperatures are whole °F; `sbpH` ÷100 (847 → 8.47);
-  `sbORP` in mV; power = `Current × 1.87` W (meter-calibrated); pump `15`=low,
-  `100`/`2`=high.
+  `sbORP` in mV; power = `Current × 1.87` W (meter-calibrated), plus 1500 W
+  while a heater is in warmup/heating, because the current sensor under-reads
+  the heater element (measured against a utility meter by jkol); energy is
+  integrated from that estimate. Pump `15`=low, `100`/`2`=high.
 
 ## Known hardware limitations
 
@@ -90,12 +103,17 @@ read and control it. Keep the spa on a trusted LAN/VLAN.
 
 ## Credits
 
-Field semantics and the power calibration were cross-checked against
-[jkol/ha-arctic-spas](https://github.com/jkol/ha-arctic-spas); cloud-based
+Field semantics, the power calibration and the heater power correction come
+from [jkol/ha-arctic-spas](https://github.com/jkol/ha-arctic-spas); the local
+MQTT transport, the filter setting commands, the CL Range presets and the
+energy sensor idea from
+[andredigenova/ha-arctic-spas](https://github.com/andredigenova/ha-arctic-spas).
+Cloud-based
 alternatives include [rgerrans/arctic_spa](https://github.com/rgerrans/arctic_spa)
 and [pashdown/arctic_spa](https://github.com/pashdown/arctic_spa).
 
 ## Status
 
-v0.6 — WebSocket (YOC ≤ 3.2.13) and local MQTT (YOC 3.2.14+) transports, picked
-automatically. Read + control verified end-to-end against a real spa.
+v0.7 — WebSocket (YOC ≤ 3.2.13) and local MQTT (YOC 3.2.14+) transports, picked
+automatically; live push updates; filter schedule, chlorine range, energy and
+network status. Read + control verified end-to-end against a real spa.

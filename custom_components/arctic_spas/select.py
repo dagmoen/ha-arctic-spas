@@ -14,9 +14,10 @@ import logging
 from homeassistant.components.select import SelectEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN, PUMP1_SPEEDS, equipment_installed, pump1_speed
+from .const import CL_RANGES, PUMP1_SPEEDS, equipment_installed, pump1_speed
 from .coordinator import SpaCoordinator
 from .entity import SpaEntity
 
@@ -31,9 +32,11 @@ _MAX_PRESSES = 4
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
-    coordinator: SpaCoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator: SpaCoordinator = entry.runtime_data
     if equipment_installed(coordinator.get, "cfgP1", "live", "P1"):
         async_add_entities([Pump1Select(coordinator)])
+    if coordinator.get("sett", "cfgSB") and coordinator.get("sett", "SBORPlo") is not None:
+        async_add_entities([ChlorineRangeSelect(coordinator)])
 
 
 class Pump1Select(SpaEntity, SelectEntity):
@@ -73,3 +76,31 @@ class Pump1Select(SpaEntity, SelectEntity):
                 await self.coordinator.client.async_send_command({"P1next": 0})
                 await asyncio.sleep(_PRESS_DWELL)
                 await self.coordinator.async_request_refresh()
+
+
+class ChlorineRangeSelect(SpaEntity, SelectEntity):
+    """SpaBoy chlorine (ORP) target range, as the app's CL Range presets."""
+
+    _attr_name = "Chlorine Range"
+    _attr_icon = "mdi:test-tube"
+    _attr_options = list(CL_RANGES)
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, coordinator: SpaCoordinator) -> None:
+        super().__init__(coordinator, "chlorine_range")
+
+    @property
+    def current_option(self) -> str | None:
+        low = self._get("sett", "SBORPlo")
+        for name, (lo, _hi) in CL_RANGES.items():
+            if low == lo:
+                return name
+        return None  # a custom range set elsewhere
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        return {"orp_low": self._get("sett", "SBORPlo"), "orp_high": self._get("sett", "SBORPhi")}
+
+    async def async_select_option(self, option: str) -> None:
+        lo, hi = CL_RANGES[option]
+        await self.coordinator.async_send_command({"SBORPlo": lo, "SBORPhi": hi})

@@ -27,13 +27,14 @@ import json
 import logging
 import os
 import struct
+from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
 
 import aiohttp
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
@@ -58,6 +59,9 @@ _WS_CLOSE_SCREEN_ONLY = 1008  # YOC 3.2.14+: "local screen only"
 _MQTT_PORT = 1883
 _MQTT_SUB_TOPIC = "/local/lpc"         # spa -> us
 _MQTT_PUB_TOPIC = "/local/websocket"   # us -> spa (queries and commands)
+# The spa's own network/cloud state, retained: /local/network/{wlan0,eth0,cloud}/status.
+_NETWORK_PREFIX = "/local/network/"
+_MQTT_NETWORK_TOPIC = _NETWORK_PREFIX + "+/status"
 _MQTT_KEEPALIVE = 30
 _MQTT_CONNECT_TIMEOUT = 10.0
 
@@ -102,12 +106,21 @@ class SpaWebSocketClient:
     The name is kept for compatibility; the transport is picked at runtime.
     """
 
-    def __init__(self, hass: HomeAssistant, host: str, port: int) -> None:
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        host: str,
+        port: int,
+        transport: str = TRANSPORT_WS,
+    ) -> None:
         self._hass = hass
         self._host = host
         self._port = port
         self._url = f"ws://{host}:{port}"
-        self.transport = TRANSPORT_WS
+        # Start on the transport that worked last time (stored in the entry).
+        self.transport = transport if transport in (TRANSPORT_WS, TRANSPORT_MQTT) else TRANSPORT_WS
+        # Called with the new transport when detection switches it.
+        self.on_transport_change: Callable[[str], None] | None = None
         self.sections: dict[str, dict[str, Any]] = {}
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._mqtt_writer: asyncio.StreamWriter | None = None
@@ -117,6 +130,10 @@ class SpaWebSocketClient:
         self._connected = asyncio.Event()
         self._live_event = asyncio.Event()
         self._sett_event = asyncio.Event()
+        # Called when the spa pushes data on its own (not as a query reply),
+        # e.g. right after a button press in the app or on the topside.
+        self.on_push: Callable[[], None] | None = None
+        self._querying = False
 
     async def async_start(self) -> None:
         self._running = True
@@ -126,6 +143,7 @@ class SpaWebSocketClient:
 
     async def async_stop(self) -> None:
         self._running = False
+        self.on_push = None
         if self._supervisor:
             self._supervisor.cancel()
         if self._ws is not None and not self._ws.closed:
@@ -157,8 +175,16 @@ class SpaWebSocketClient:
                     "Spa %s WebSocket is screen-only (YOC 3.2.14+); using MQTT on port %d",
                     self._host, _MQTT_PORT,
                 )
-                self.transport = TRANSPORT_MQTT
+                self._set_transport(TRANSPORT_MQTT)
                 continue
+            except ConnectionRefusedError:
+                if self.transport == TRANSPORT_MQTT:
+                    # No broker (anymore): back to the WebSocket, which
+                    # re-detects screen-only firmware by itself.
+                    _LOGGER.info("Spa %s refused MQTT; trying the WebSocket", self._host)
+                    self._set_transport(TRANSPORT_WS)
+                else:
+                    _LOGGER.debug("Spa %s refused the WebSocket", self._host)
             except Exception as err:  # noqa: BLE001 - keep the supervisor alive
                 _LOGGER.debug("Spa %s connection error: %s", self.transport, err)
             finally:
@@ -172,6 +198,13 @@ class SpaWebSocketClient:
             delay = _RECONNECT_BACKOFF[min(attempt, len(_RECONNECT_BACKOFF) - 1)]
             attempt += 1
             await asyncio.sleep(delay)
+
+    def _set_transport(self, transport: str) -> None:
+        if transport == self.transport:
+            return
+        self.transport = transport
+        if self.on_transport_change is not None:
+            self.on_transport_change(transport)
 
     # ── WebSocket transport ──────────────────────────────────────────────────
 
@@ -228,9 +261,10 @@ class SpaWebSocketClient:
             )
             if ptype != 2 or len(body) < 2 or body[1] != 0:
                 raise ConnectionError(f"MQTT connect refused: {body!r}")
-            writer.write(
-                _mqtt_packet(0x82, struct.pack("!H", 1) + _mqtt_str(_MQTT_SUB_TOPIC) + b"\x00")
+            subscribe = struct.pack("!H", 1) + b"".join(
+                _mqtt_str(topic) + b"\x00" for topic in (_MQTT_SUB_TOPIC, _MQTT_NETWORK_TOPIC)
             )
+            writer.write(_mqtt_packet(0x82, subscribe))
             await writer.drain()
 
             self._mqtt_writer = writer
@@ -248,8 +282,13 @@ class SpaWebSocketClient:
                 )
                 if ptype == 3:  # PUBLISH (we only subscribe at QoS 0)
                     topic_len = struct.unpack("!H", body[:2])[0]
-                    got_data = True
-                    self._handle(body[2 + topic_len:].decode(errors="replace"))
+                    topic = body[2:2 + topic_len].decode(errors="replace")
+                    payload = body[2 + topic_len:].decode(errors="replace")
+                    if topic.startswith(_NETWORK_PREFIX):
+                        self._handle_network(topic[len(_NETWORK_PREFIX):], payload)
+                    else:
+                        got_data = True
+                        self._handle(payload)
         finally:
             if pinger:
                 pinger.cancel()
@@ -289,6 +328,21 @@ class SpaWebSocketClient:
                 self._live_event.set()
             elif section == "sett":
                 self._sett_event.set()
+            if not self._querying and self.on_push is not None:
+                self.on_push()
+
+    def _handle_network(self, name: str, raw: str) -> None:
+        """Store a /local/network/<name>/status message under sections["network"]."""
+        name = name.split("/", 1)[0]
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return
+        if not isinstance(data, dict):
+            return
+        self.sections.setdefault("network", {})[name] = data
+        if not self._querying and self.on_push is not None:
+            self.on_push()
 
     async def _send(self, payload: dict[str, Any]) -> None:
         """Send JSON on whichever transport is up; raise if none is."""
@@ -308,6 +362,13 @@ class SpaWebSocketClient:
             raise UpdateFailed("spa not reachable") from err
         self._live_event.clear()
         self._sett_event.clear()
+        self._querying = True
+        try:
+            return await self._async_query_inner()
+        finally:
+            self._querying = False
+
+    async def _async_query_inner(self) -> dict[str, dict[str, Any]]:
         try:
             await self._send(QUERY)
         except (ConnectionError, OSError, aiohttp.ClientError) as err:
@@ -352,6 +413,29 @@ class SpaCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         )
         self.entry = entry
         self.client = client
+        self._push_handle: asyncio.TimerHandle | None = None
+        client.on_push = self._on_push
+
+    @callback
+    def _on_push(self) -> None:
+        """Publish spa-initiated updates now instead of at the next poll.
+
+        Pushes come in bursts (e.g. P1 then Current a second later), so they
+        are coalesced. async_update_listeners() is used rather than
+        async_set_updated_data() so the poll timer keeps running: `sett`,
+        `status` and `error` only arrive as replies to a query.
+        """
+        if self._push_handle is not None:
+            return
+
+        def _flush() -> None:
+            self._push_handle = None
+            if self.data is None:  # first refresh not done yet
+                return
+            self.data = {k: dict(v) for k, v in self.client.sections.items()}
+            self.async_update_listeners()
+
+        self._push_handle = self.hass.loop.call_later(0.3, _flush)
 
     async def _async_update_data(self) -> dict[str, dict[str, Any]]:
         return await self.client.async_query()

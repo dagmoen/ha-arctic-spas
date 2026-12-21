@@ -14,7 +14,7 @@ from homeassistant.const import UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN, MAX_TEMP_F, MIN_TEMP_F
+from .const import MAX_TEMP_F, MIN_TEMP_F
 from .coordinator import SpaCoordinator
 from .entity import SpaEntity
 
@@ -22,7 +22,7 @@ from .entity import SpaEntity
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
-    coordinator: SpaCoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator: SpaCoordinator = entry.runtime_data
     async_add_entities([SpaClimate(coordinator)])
 
 
@@ -32,14 +32,22 @@ class SpaClimate(SpaEntity, ClimateEntity):
     _attr_name = None
     _attr_temperature_unit = UnitOfTemperature.FAHRENHEIT
     _attr_target_temperature_step = 1
-    _attr_min_temp = MIN_TEMP_F
-    _attr_max_temp = MAX_TEMP_F
     _attr_hvac_modes = [HVACMode.HEAT]
     _attr_hvac_mode = HVACMode.HEAT
     _attr_supported_features = ClimateEntityFeature.TARGET_TEMPERATURE
 
     def __init__(self, coordinator: SpaCoordinator) -> None:
         super().__init__(coordinator, "thermostat")
+
+    @property
+    def min_temp(self) -> float:
+        value = self._get("const", "setTSPmin")
+        return float(value) if value is not None else MIN_TEMP_F
+
+    @property
+    def max_temp(self) -> float:
+        value = self._get("const", "setTSPmax")
+        return float(value) if value is not None else MAX_TEMP_F
 
     @property
     def current_temperature(self) -> float | None:
@@ -63,5 +71,5 @@ class SpaClimate(SpaEntity, ClimateEntity):
         temp = kwargs.get("temperature")
         if temp is None:
             return
-        value = max(MIN_TEMP_F, min(MAX_TEMP_F, int(round(temp))))
+        value = int(max(self.min_temp, min(self.max_temp, round(temp))))
         await self.coordinator.async_send_command({"setTSP": value})

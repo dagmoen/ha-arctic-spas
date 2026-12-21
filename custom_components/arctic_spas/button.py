@@ -6,7 +6,6 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN
 from .coordinator import SpaCoordinator
 from .entity import SpaEntity
 
@@ -22,7 +21,7 @@ BUTTONS = [
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
-    coordinator: SpaCoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator: SpaCoordinator = entry.runtime_data
     entities = []
     for spec in BUTTONS:
         cfg = spec.get("cfg")

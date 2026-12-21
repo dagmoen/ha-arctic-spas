@@ -22,13 +22,18 @@ except ImportError:  # older HA
 from .const import CONF_SPA_GUID, DEFAULT_PORT, DOMAIN
 
 
+_MQTT_PORT = 1883
+
+
 def _test_connection(host: str, port: int) -> bool:
-    """Return True if the spa's WebSocket port is reachable."""
-    try:
-        with socket.create_connection((host, port), timeout=5):
-            return True
-    except OSError:
-        return False
+    """Return True if the spa answers on its WebSocket or MQTT port."""
+    for candidate in (port, _MQTT_PORT):
+        try:
+            with socket.create_connection((host, candidate), timeout=5):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 class ArcticSpaConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -76,6 +81,9 @@ class ArcticSpaConfigFlow(ConfigFlow, domain=DOMAIN):
             return self.async_abort(reason="not_arctic_spa")
 
         host = props.get("device_ip") or discovery_info.host
+        # A spa added by hand is keyed on its host, not its guid: don't offer
+        # it again as a new discovery.
+        self._async_abort_entries_match({CONF_HOST: host})
         self._host = host
         self._port = DEFAULT_PORT
         self._spa_guid = spa_guid
